@@ -77,6 +77,9 @@ COALESCE_REASONS = frozenset(
     {
         "interval",
         "no_decode",
+        "high_hit_wait",
+        "high_hit_ready",
+        "high_hit_timeout",
         "kv_high",
         "ttft",
         "partial",
@@ -97,6 +100,30 @@ class CoalesceParams:
     fill_ratio: float = 0.9
     stall_ticks: int = 10
     ttft_ticks: int = 200
+    high_hit_min_bs: int = 0
+    high_hit_ratio: float = 0.99
+    high_hit_max_uncached: int = 256
+    high_hit_timeout_ms: int = 60000
+
+    def __post_init__(self):
+        if self.high_hit_min_bs < 0 or not 0 < self.high_hit_ratio <= 1:
+            raise ValueError(
+                "Expected non-negative high-hit batch size and ratio in (0, 1]"
+            )
+        if self.high_hit_max_uncached < 0 or self.high_hit_timeout_ms <= 0:
+            raise ValueError(
+                "Expected non-negative uncached limit and positive timeout"
+            )
+
+    def is_high_hit(self, total: int, matched: int, max_new_tokens: int) -> bool:
+        # Count device hits only. Even a full match needs one prompt token.
+        cached = min(matched, total - 1)
+        return (
+            max_new_tokens > 1
+            and total > 0
+            and cached >= total * self.high_hit_ratio
+            and total - cached <= self.high_hit_max_uncached
+        )
 
     @property
     def partial_ticks(self) -> int:
@@ -124,6 +151,8 @@ def decide_coalesce(
     queue: Sequence[int],
     partial: Sequence[int],
     kv_high: Sequence[int],
+    high_hit: Sequence[int] = (),
+    expired: Sequence[int] = (),
 ) -> Tuple[CoalesceState, bool, str]:
     """One coalesce tick from the DP-gathered per-rank state; identical on every rank.
 
@@ -162,6 +191,20 @@ def decide_coalesce(
     if remaining > 0 and running_decode > 0:
         return hold("interval", count=False)
     if running_decode == 0:
+        # Empty ranks participate while the first wave arrives. A cold prompt,
+        # warmup or partial chunk must still make progress immediately.
+        if (
+            params.high_hit_min_bs
+            and any(high_hit)
+            and list(high_hit) == list(queue)
+            and not any(partial)
+            and not any(kv_high)
+        ):
+            if all(prefillable) and min(high_hit) >= params.high_hit_min_bs:
+                return fire("high_hit_ready")
+            if any(expired):
+                return fire("high_hit_timeout")
+            return hold("high_hit_wait", count=False)
         return fire("no_decode")
     if any(k and f for k, f in zip(kv_high, prefillable)):
         return fire("kv_high")
@@ -257,13 +300,19 @@ class PrefillDelayer:
                 fill_ratio=schedule.prefill_delayer_fill_ratio,
                 stall_ticks=schedule.prefill_delayer_stall_ticks,
                 ttft_ticks=schedule.prefill_delayer_ttft_ticks,
+                high_hit_min_bs=schedule.prefill_delayer_high_hit_min_bs,
+                high_hit_ratio=schedule.prefill_delayer_high_hit_ratio,
+                high_hit_max_uncached=schedule.prefill_delayer_high_hit_max_uncached,
+                high_hit_timeout_ms=schedule.prefill_delayer_high_hit_timeout_ms,
             )
             self._kv_high_watermark = schedule.prefill_delayer_kv_high_watermark
             self._coalesce_state = CoalesceState()
             self._coalesce_armed = False
-            # Per rank: prefillable, running, pending tokens, waiting queue, partial, kv_high.
+            self._high_hit_since = None
+            # Only extend the existing collective when idle batching is enabled.
+            nfields = 8 if self._coalesce_params.high_hit_min_bs else 6
             self._coalesce_buffer = torch.empty(
-                (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+                (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, nfields),
                 dtype=torch.int64,
                 device=self._gather_device,
             )
@@ -524,16 +573,26 @@ class PrefillDelayer:
         waiting_queue_len: int,
         partial: bool,
         token_usage: float,
+        high_hit_count: int = 0,
     ) -> _NegotiateOutput:
+        fields = [
+            int(local_prefillable),
+            running_batch,
+            min(pending_tokens, self._coalesce_params.chunk),
+            waiting_queue_len,
+            int(partial),
+            int(token_usage >= self._kv_high_watermark),
+        ]
+        now = None
+        if self._coalesce_params.high_hit_min_bs:
+            now = time.monotonic()
+            expired = self._high_hit_since is not None and (
+                (now - self._high_hit_since) * 1000
+                >= self._coalesce_params.high_hit_timeout_ms
+            )
+            fields.extend([high_hit_count, int(expired)])
         local_info = torch.tensor(
-            [
-                int(local_prefillable),
-                running_batch,
-                min(pending_tokens, self._coalesce_params.chunk),
-                waiting_queue_len,
-                int(partial),
-                int(token_usage >= self._kv_high_watermark),
-            ],
+            fields,
             device=self._gather_device,
             dtype=torch.int64,
         )
@@ -552,7 +611,16 @@ class PrefillDelayer:
             queue=cols[3],
             partial=cols[4],
             kv_high=cols[5],
+            high_hit=cols[6] if len(cols) > 6 else (),
+            expired=cols[7] if len(cols) > 6 else (),
         )
+        # Start on the same decision on all ranks, including empty ones.
+        # Only the gathered expiration bits may release a waiting batch.
+        if reason == "high_hit_wait":
+            if self._high_hit_since is None:
+                self._high_hit_since = now
+        else:
+            self._high_hit_since = None
         self._coalesce_armed = False
         return _NegotiateOutput(
             next_state=None,
@@ -585,7 +653,12 @@ class PrefillDelayerSinglePassExecutor:
         return self._result is not None
 
     def negotiate_coalesce(
-        self, *, local_prefillable: bool, pending_tokens: int, partial: bool
+        self,
+        *,
+        local_prefillable: bool,
+        pending_tokens: int,
+        partial: bool,
+        high_hit_count: int = 0,
     ) -> bool:
         """Coalesce mode: the single negotiation of this pass (every DP rank calls it once)."""
         assert self._prefill_delayer.coalesce and not self._called
@@ -595,6 +668,7 @@ class PrefillDelayerSinglePassExecutor:
             pending_tokens=pending_tokens,
             waiting_queue_len=self._waiting_queue_len,
             partial=partial,
+            high_hit_count=high_hit_count,
             token_usage=self._token_usage,
         )
         return self._result.output_allow

@@ -386,7 +386,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    match_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -5279,6 +5283,24 @@ class Scheduler(
             or req.session is not None
         )
 
+    def _coalesce_high_hits(self) -> int:
+        params = self.prefill_delayer._coalesce_params
+        matched = self.schedule_planner.waiting_queue_prefix_matched(self.waiting_queue)
+        hits = 0
+        for req in self.waiting_queue:
+            if req.output_ids or req.sampling_params.max_new_tokens <= 1:
+                continue
+            if not matched:
+                # FCFS can skip prefix matching. Do not issue external collectives.
+                match_kv_cache(req, self.tree_cache, probe_external=False)
+            if params.is_high_hit(
+                len(req.origin_input_ids),
+                req.prefix_len,
+                req.sampling_params.max_new_tokens,
+            ):
+                hits += 1
+        return hits
+
     def _coalesce_pending_tokens(self) -> int:
         budget = self.prefill_delayer._coalesce_params.chunk
         pending = 0
@@ -5382,10 +5404,17 @@ class Scheduler(
             return None, running_batch
 
         if prefill_delayer_single_pass is not None and self.prefill_delayer.coalesce:
-            # After the ranking above, num_matched_prefix_tokens is fresh.
+            high_hit_count = 0
+            if (
+                self.prefill_delayer._coalesce_params.high_hit_min_bs
+                and not running_bs
+                and self.chunked_req is None
+            ):
+                high_hit_count = self._coalesce_high_hits()
             if not prefill_delayer_single_pass.negotiate_coalesce(
                 local_prefillable=True,
                 pending_tokens=self._coalesce_pending_tokens(),
+                high_hit_count=high_hit_count,
                 partial=self.chunked_req is not None,
             ):
                 return None, running_batch

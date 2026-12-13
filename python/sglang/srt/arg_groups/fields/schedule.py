@@ -333,6 +333,22 @@ class Schedule(msgspec.Struct):
         int,
         "Coalesce mode: release after holding a prefill-ready group this many passes.",
     ] = 200
+    prefill_delayer_high_hit_min_bs: A[
+        int,
+        "Coalesce only: wait for this many high-hit prompts per attention DP rank before starting an idle batch. Zero disables waiting.",
+    ] = 0
+    prefill_delayer_high_hit_ratio: A[
+        float,
+        "Minimum device prefix hit fraction for idle batch formation.",
+    ] = 0.99
+    prefill_delayer_high_hit_max_uncached: A[
+        int,
+        "Maximum remaining prompt tokens per high-hit request.",
+    ] = 256
+    prefill_delayer_high_hit_timeout_ms: A[
+        int,
+        "Maximum wall-clock wait in milliseconds for an idle high-hit batch.",
+    ] = 60000
     prefill_delayer_kv_high_watermark: A[
         float,
         "Coalesce mode: release at once when any prefillable rank's KV usage reaches this.",
